@@ -19,12 +19,12 @@ htmlcov/
 .vscode/
 .idea/
 .claude/
+CLAUDE.md
 .DS_Store
 Thumbs.db
 
 # Documents: only the demo PDFs are committed, your own files stay local
 docs/*
-!docs/.gitkeep
 !docs/Demo_*.pdf
 
 # SQL project build output

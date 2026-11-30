@@ -1,8 +1,8 @@
 -- ============================================================
--- 2 of 4: DESIGN AND DEVELOP (sections 8–18)
+-- 2 of 4: DESIGN AND DEVELOP (sections 8–18, plus 9b and 10b)
 -- Tables and constraints, sequences, the json type, a view, functions and a trigger, CTEs and
 -- window functions, regex, fuzzy matching, temporal/ledger/graph/in-memory tables, partitioning,
--- columnstore and error handling, all on the app's documents.
+-- columnstore, error handling, chunking with AI_GENERATE_CHUNKS and rowversion, all on the app's documents.
 --
 -- Connect as described in 01-app-searches.sql, then run one section at a time.
 --
@@ -78,6 +78,34 @@ DECLARE @v VECTOR(3) = '[3.0, 4.0, 0.0]';
 SELECT VECTOR_NORMALIZE(@v, 'norm2') AS normalized;  -- [0.6, 0.8, 0]
 GO
 
+-- ── 9b. Chunking in T-SQL: AI_GENERATE_CHUNKS ──────────────────
+-- The app splits documents in Python (500 characters, 50 overlap). The database can do a fixed-size split too.
+-- OVERLAP is a percentage of CHUNK_SIZE, so 10 means 50 characters of the previous chunk. This needs compatibility level 170.
+-- The stored chunks already overlap, so joining them repeats some text: the counts are close, not equal
+WITH documents AS
+(
+    SELECT source, COUNT(*) AS stored_chunks,
+           STRING_AGG(content, N' ') WITHIN GROUP (ORDER BY id) AS full_text
+    FROM dbo.chunks
+    GROUP BY source
+)
+SELECT d.source, d.stored_chunks, COUNT(c.chunk) AS generated_chunks, MAX(c.chunk_length) AS longest
+FROM documents AS d
+CROSS APPLY AI_GENERATE_CHUNKS (SOURCE = d.full_text, CHUNK_TYPE = FIXED, CHUNK_SIZE = 500, OVERLAP = 10) AS c
+GROUP BY d.source, d.stored_chunks
+ORDER BY d.source;
+
+-- chunk_order and chunk_offset show where each chunk sits in the text
+SELECT TOP (3) c.chunk_order, c.chunk_offset, c.chunk_length, LEFT(c.chunk, 60) AS start_of_chunk
+FROM (SELECT STRING_AGG(content, N' ') WITHIN GROUP (ORDER BY id) AS full_text
+      FROM dbo.chunks WHERE source = N'Demo_Starfsmannahandbok.pdf') AS d
+CROSS APPLY AI_GENERATE_CHUNKS (SOURCE = d.full_text, CHUNK_TYPE = FIXED, CHUNK_SIZE = 500, OVERLAP = 10) AS c
+ORDER BY c.chunk_order;
+
+-- With a model registered (section 25) the next step would be one statement per chunk:
+--   SELECT c.chunk, AI_GENERATE_EMBEDDINGS(c.chunk USE MODEL MyModel) FROM ... CROSS APPLY AI_GENERATE_CHUNKS (...) AS c;
+GO
+
 -- ── 10. A logged answer: SEQUENCE, constraints, the json type and a JSON index ──
 -- A sequence hands out answer numbers (unlike IDENTITY, it isn't tied to one table)
 CREATE SEQUENCE dbo.answer_number AS INT START WITH 1000 INCREMENT BY 1;
@@ -126,6 +154,25 @@ BEGIN CATCH
 END CATCH;
 
 SELECT id, question, details FROM dbo.answers;
+GO
+
+-- ── 10b. Optimistic concurrency: rowversion ────────────────────
+-- A rowversion column gets a new value every time its row is updated. A session reads it with the row and
+-- saves with "WHERE row_version = what I read", so an update fails (0 rows) if someone changed the row in between
+ALTER TABLE dbo.answers ADD row_version ROWVERSION;
+GO
+
+DECLARE @id INT = (SELECT MAX(id) FROM dbo.answers);
+DECLARE @seen BINARY(8) = (SELECT row_version FROM dbo.answers WHERE id = @id);  -- session A reads the row
+
+UPDATE dbo.answers SET question = question + N' (breytt)' WHERE id = @id;        -- session B changes it first
+
+UPDATE dbo.answers SET question = N'Session A edit' WHERE id = @id AND row_version = @seen;
+SELECT @@ROWCOUNT AS rows_updated_with_old_version;                              -- 0: session A must read again
+
+SET @seen = (SELECT row_version FROM dbo.answers WHERE id = @id);
+UPDATE dbo.answers SET question = N'Session A edit' WHERE id = @id AND row_version = @seen;
+SELECT @@ROWCOUNT AS rows_updated_with_new_version;                              -- 1
 GO
 
 -- ── 11. Querying JSON ──────────────────────────────────────────
