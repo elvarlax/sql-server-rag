@@ -1,7 +1,8 @@
 -- ============================================================
--- 3 of 4: SECURE AND OPTIMIZE (sections 19–25)
+-- 3 of 4: SECURE AND OPTIMIZE (sections 19–25, plus 19b, 23b, 23c and 24b)
 -- Row-Level Security, Dynamic Data Masking, column-level encryption, auditing, performance
--- (statistics, DMVs, blocking, isolation levels), Change Tracking, and calling models from T-SQL.
+-- (statistics, DMVs, blocking, deadlocks, isolation levels, Query Store plan forcing), Change Tracking, Change Data Capture,
+-- SESSION_CONTEXT with RLS, and calling models from T-SQL.
 --
 -- Connect as described in 01-app-searches.sql, then run one section at a time.
 --
@@ -55,6 +56,45 @@ EXECUTE AS USER = N'hr_user';
 SELECT TOP (3) source, VECTOR_DISTANCE('cosine', embedding, @it_question) AS distance
 FROM dbo.chunks ORDER BY distance;
 REVERT;
+GO
+
+-- ── 19b. Row-Level Security with SESSION_CONTEXT ───────────────
+-- Section 19 filters by database user. An app that shares one login (a connection pool, Data API builder) can
+-- instead set the user's department in SESSION_CONTEXT after connecting, and the predicate reads it
+CREATE TABLE dbo.department_notes
+(
+    id         INT IDENTITY CONSTRAINT PK_department_notes PRIMARY KEY,
+    department VARCHAR(20)   NOT NULL,
+    note       NVARCHAR(200) NOT NULL
+);
+INSERT INTO dbo.department_notes (department, note) VALUES ('HR', N'HR note'), ('IT', N'IT note'), ('Finance', N'Finance note');
+CREATE USER app_user WITHOUT LOGIN;
+GRANT SELECT ON dbo.department_notes TO app_user;
+GO
+
+CREATE FUNCTION security.can_see_department_ctx (@department VARCHAR(20))
+RETURNS TABLE
+WITH SCHEMABINDING
+AS
+RETURN
+    SELECT 1 AS allowed
+    WHERE USER_NAME() = N'dbo'
+       OR @department = CAST(SESSION_CONTEXT(N'department') AS VARCHAR(20));
+GO
+
+CREATE SECURITY POLICY security.department_notes_filter
+    ADD FILTER PREDICATE security.can_see_department_ctx(department) ON dbo.department_notes
+    WITH (STATE = ON);
+GO
+
+EXECUTE AS USER = N'app_user';
+SELECT COUNT(*) AS visible_before_context FROM dbo.department_notes;                    -- 0: no department set, nothing visible
+EXEC sys.sp_set_session_context @key = N'department', @value = 'HR';                    -- a real app adds @read_only = 1
+SELECT department, note FROM dbo.department_notes;                                      -- HR only
+EXEC sys.sp_set_session_context @key = N'department', @value = 'IT';
+SELECT department, note FROM dbo.department_notes;                                      -- IT only
+REVERT;
+EXEC sys.sp_set_session_context @key = N'department', @value = NULL;                    -- clear it for the next section
 GO
 
 -- ── 20. Dynamic Data Masking: the email addresses in the documents ──
@@ -191,6 +231,57 @@ COMMIT;
 SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
 GO
 
+-- ── 23b. Query Store: forcing a plan ───────────────────────────
+-- Query Store keeps the plans of each query. When a query gets slower because the optimizer picked a worse plan,
+-- you can force the earlier one. Capture mode ALL keeps even cheap queries
+ALTER DATABASE SqlServerRagScratch SET QUERY_STORE = ON (OPERATION_MODE = READ_WRITE, QUERY_CAPTURE_MODE = ALL);
+GO
+
+SELECT /* qs_demo */ COUNT(*) AS it_chunks FROM dbo.chunks WHERE department = 'IT';
+EXEC sys.sp_query_store_flush_db;  -- write what is still in memory to the store
+GO
+
+DECLARE @query_id BIGINT, @plan_id BIGINT;
+SELECT TOP (1) @query_id = q.query_id, @plan_id = p.plan_id
+FROM sys.query_store_query AS q
+JOIN sys.query_store_query_text AS t ON t.query_text_id = q.query_text_id
+JOIN sys.query_store_plan AS p ON p.query_id = q.query_id
+WHERE t.query_sql_text LIKE N'%qs_demo%' AND t.query_sql_text NOT LIKE N'%query_store%'
+ORDER BY p.last_execution_time DESC;
+
+EXEC sys.sp_query_store_force_plan @query_id = @query_id, @plan_id = @plan_id;
+SELECT query_id, plan_id, is_forced_plan FROM sys.query_store_plan WHERE plan_id = @plan_id;
+
+EXEC sys.sp_query_store_unforce_plan @query_id = @query_id, @plan_id = @plan_id;
+SELECT query_id, plan_id, is_forced_plan FROM sys.query_store_plan WHERE plan_id = @plan_id;
+GO
+
+-- Automatic plan correction does this for you: it forces the last good plan when a regression is detected
+ALTER DATABASE SqlServerRagScratch SET AUTOMATIC_TUNING (FORCE_LAST_GOOD_PLAN = ON);
+SELECT name, desired_state_desc, actual_state_desc FROM sys.database_automatic_tuning_options;
+GO
+
+-- ── 23c. Deadlocks ──────────────────────────────────────────────
+-- Two sessions each hold a lock the other needs. SQL Server ends one of them (the victim, error 1205).
+-- Run these in two query windows, both on SqlServerRagScratch (USE SqlServerRagScratch;), in the numbered order:
+--   1. Window A:  BEGIN TRAN; UPDATE dbo.feedback SET rating = rating;
+--   2. Window B:  BEGIN TRAN; UPDATE dbo.answers  SET question = question;
+--   3. Window A:  UPDATE dbo.answers  SET question = question;   -- waits for B
+--   4. Window B:  UPDATE dbo.feedback SET rating = rating;       -- deadlock: one window gets error 1205
+-- Then run ROLLBACK in the window that is still open.
+-- The fix is the same order of access in every transaction, and short transactions.
+-- Deadlock reports are kept by the system_health Extended Events session:
+SELECT TOP (3)
+    x.event_xml.value('(@timestamp)[1]', 'datetime2') AS occurred_at,
+    x.event_xml.query('.')                            AS deadlock_report
+FROM (SELECT CAST(st.target_data AS XML) AS target_xml
+      FROM sys.dm_xe_session_targets AS st
+      JOIN sys.dm_xe_sessions AS s ON s.address = st.event_session_address
+      WHERE s.name = N'system_health' AND st.target_name = N'ring_buffer') AS t
+CROSS APPLY t.target_xml.nodes('RingBufferTarget/event[@name="xml_deadlock_report"]') AS x(event_xml)
+ORDER BY occurred_at DESC;
+GO
+
 -- ── 24. Keeping embeddings in sync: Change Tracking ────────────
 -- When a document changes, only its changed chunks need new embeddings. Change Tracking records which
 -- rows changed; a job re-embeds those. (Alternatives: a trigger, section 25; CDC; Change Event Streaming.)
@@ -208,6 +299,36 @@ WHERE id IN (SELECT TOP (2) id FROM dbo.chunks WHERE source = N'Demo_Fjarvinnust
 SELECT c.id, c.source, ct.SYS_CHANGE_OPERATION AS operation
 FROM CHANGETABLE(CHANGES dbo.chunks, @last_sync) AS ct
 JOIN dbo.chunks AS c ON c.id = ct.id;
+GO
+
+-- ── 24b. Change Data Capture ────────────────────────────────────
+-- Change Tracking (section 24) says which rows changed. CDC also keeps the old and new values, read from the
+-- transaction log by a SQL Server Agent job (the db service in docker-compose.yml sets MSSQL_AGENT_ENABLED)
+EXEC sys.sp_cdc_enable_db;
+EXEC sys.sp_cdc_enable_table
+    @source_schema = N'dbo', @source_name = N'feedback',
+    @role_name = NULL,              -- no gating role
+    @supports_net_changes = 1;      -- needs a primary key or unique index
+GO
+
+UPDATE dbo.feedback SET rating = 3;
+UPDATE dbo.feedback SET rating = 2;
+GO
+
+WAITFOR DELAY '00:00:10';  -- the capture job polls every 5 seconds by default
+GO
+
+DECLARE @from_lsn BINARY(10) = sys.fn_cdc_get_min_lsn(N'dbo_feedback');
+DECLARE @to_lsn   BINARY(10) = sys.fn_cdc_get_max_lsn();
+
+-- Every change, with the values before (operation 3) and after (4) each update
+SELECT __$operation AS operation, answer_id, rating
+FROM cdc.fn_cdc_get_all_changes_dbo_feedback(@from_lsn, @to_lsn, N'all update old')
+ORDER BY __$start_lsn, __$seqval, __$operation;
+
+-- Net changes: one row per key with the final state, however many updates happened
+SELECT __$operation AS operation, answer_id, rating
+FROM cdc.fn_cdc_get_net_changes_dbo_feedback(@from_lsn, @to_lsn, N'all');
 GO
 
 -- ── 25. Embedding models inside SQL Server (needs an HTTPS endpoint) ──

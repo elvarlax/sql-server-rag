@@ -47,11 +47,11 @@ Connect with SSMS or VS Code to `tcp:localhost,1433` as `sa` (password in `.env`
 | Script | What it covers |
 |---|---|
 | [`01-app-searches.sql`](sql/01-app-searches.sql) | The app's own searches: what's stored, vector search with and without the DiskANN index, full-text and hybrid search, the app login's permissions, and what each search costs in Query Store |
-| [`02-design-and-develop.sql`](sql/02-design-and-develop.sql) | Constraints and sequences, the `json` type and JSON indexes, views, functions and triggers, CTEs and window functions, regular expressions, fuzzy matching, temporal, ledger, graph and in-memory tables, partitioning, columnstore, and error handling |
-| [`03-secure-and-optimize.sql`](sql/03-secure-and-optimize.sql) | Row-Level Security (also in vector search), Dynamic Data Masking, column-level encryption, auditing, execution statistics, DMVs, isolation levels, Change Tracking for keeping embeddings in sync, and calling a model from T-SQL |
+| [`02-design-and-develop.sql`](sql/02-design-and-develop.sql) | Constraints and sequences, the `json` type and JSON indexes, views, functions and triggers, CTEs and window functions, regular expressions, fuzzy matching, temporal, ledger, graph and in-memory tables, partitioning, columnstore, error handling, chunking with `AI_GENERATE_CHUNKS`, and `rowversion` |
+| [`03-secure-and-optimize.sql`](sql/03-secure-and-optimize.sql) | Row-Level Security (also in vector search, and with `SESSION_CONTEXT`), Dynamic Data Masking, column-level encryption, auditing, execution statistics, DMVs, isolation levels, Query Store plan forcing, deadlocks, Change Tracking and Change Data Capture for keeping embeddings in sync, and calling a model from T-SQL |
 | [`04-vector-search-at-scale.sql`](sql/04-vector-search-at-scale.sql) | Exact search against DiskANN, and float32 against half-precision float16 vectors, on 20,000 vectors made from the real embeddings plus noise: storage, index build time, query time and recall |
 
-Scripts 2 to 4 work on a copy of the documents in a separate scratch database, so the app's database stays as it is. Every section has been run against the database.
+Scripts 2 to 4 work on a copy of the documents in a separate scratch database, so the app's database stays as it is. I've run the sections against the database, except section 25 (calling a model from T-SQL), which is commented out because it needs a model behind HTTPS. The deadlock steps in section 23c need two query windows.
 
 ## Use it from Claude Code (MCP)
 

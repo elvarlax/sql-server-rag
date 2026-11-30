@@ -13,6 +13,7 @@ services:
     environment:
       ACCEPT_EULA: "Y"
       MSSQL_SA_PASSWORD: ${SQL_PASSWORD}
+      MSSQL_AGENT_ENABLED: "true"  # for Change Data Capture (sql/03, 24b)
     ports:
       - "1433:1433"
     volumes:
