@@ -1,10 +1,10 @@
 # App
 streamlit==1.69.0
-openai==3.74.1
+openai==3.76.1
 ollama==0.6.5
 pyodbc==5.5.0
-python-dotenv==1.2.4
-mcp==2.4.0
+python-dotenv==1.2.5
+mcp==2.4.1
 typing-extensions==4.16.0
 
 # Document loading (SimpleDirectoryReader; pdf via pypdf, docx via docx2txt)
